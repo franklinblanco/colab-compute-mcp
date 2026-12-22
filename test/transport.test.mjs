@@ -29,7 +29,10 @@ test("rejects path traversal, control paths, unsafe env names, and missing works
 
 async function temp(t) {
   const dir = await mkdtemp(join(tmpdir(), "colab-mcp-unit-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(async () => {
+    await killHolders(dir);
+    await rm(dir, { recursive: true, force: true });
+  });
   return realpath(dir);
 }
 
@@ -161,7 +164,6 @@ const holdStdio = (root) => `sleep 60 & echo $! >> '${join(root, "holders")}'`;
 for (const action of ["prepare", "upload", "run", "artifacts"]) {
   test(`aborting during ${action} settles while the ControlMaster holds the client's stdio`, { timeout: 10_000 }, async (t) => {
     const root = await temp(t);
-    t.after(() => killHolders(root));
     const bin = join(root, "home", ".local", "bin");
     const workspace = join(root, "workspace");
     await mkdir(bin, { recursive: true });
@@ -193,7 +195,6 @@ test("a command timeout settles when a descendant holds its stdio", { timeout: 1
   for (const [name, last] of [["running child", "exec sleep 60"], ["exited child", "exit 0"]]) {
     await t.test(name, async (t) => {
       const root = await temp(t);
-      t.after(() => killHolders(root));
       await assert.rejects(checked({ program: "/bin/sh", args: ["-c", `${holdStdio(root)}; ${last}`] },
         "Timed out.", 300), /Timed out/u);
     });
