@@ -222,3 +222,55 @@ test("aborting a waiting MCP call cancels and cleans its job", async (t) => {
   assert.equal((await result).status, "cancelled");
   assert.equal(cleaned.length, 1);
 });
+
+const never = () => new Promise(() => {});
+
+test("a timed-out or cancelled run that never settles still releases its slot", async (t) => {
+  const { pool, transport, submit, starts, assigned, cleaned } = createPool(t, {
+    maxVms: 1, maxCpuJobs: 1, settleTimeoutMs: 50,
+  });
+  const run = transport.run;
+  const stuck = [];
+  transport.run = (session, id, input, signal) => {
+    if (input.command === "next") return run(session, id, input, signal);
+    stuck.push(id);
+    return never();
+  };
+  const a = await submit("a", "times out", { timeoutSeconds: 1 });
+  await count(starts, 1);
+  finish(starts[0]);
+  await count(stuck, 1);
+  await until(() => pool.jobStatus("a", a.jobId).status === "timed_out");
+  const b = await submit("a", "cancelled");
+  await count(stuck, 2);
+  assert.equal((await pool.cancel("a", b.jobId)).status, "cancelled");
+  assert.deepEqual(cleaned.map(({ id }) => id), [a.jobId, b.jobId]);
+  const [vm] = (await pool.status()).vms;
+  assert.deepEqual([vm.state, vm.activeJobs, vm.availableSlots], ["ready", 0, 1]);
+  await submit("a", "next");
+  await count(assigned, 1);
+  assert.equal(starts.length, 1);
+});
+
+test("a hung cleanup releases its job and retires the VM after the other job finishes", async (t) => {
+  const { pool, transport, submit, starts, assigned, stops } = createPool(t, { maxVms: 1, settleTimeoutMs: 50 });
+  const a = await submit("a", "first");
+  const b = await submit("b", "second");
+  transport.clean = (_, id) => id === a.jobId ? never() : Promise.resolve();
+  await count(starts, 1);
+  finish(starts[0]);
+  await count(assigned, 2);
+  assert.equal((await pool.cancel("a", a.jobId)).status, "cancelled");
+  const [vm] = (await pool.status()).vms;
+  assert.deepEqual([vm.state, vm.activeJobs, vm.availableSlots], ["draining", 1, 0]);
+  assert.equal(pool.jobStatus("b", b.jobId).status, "running");
+  assert.deepEqual(stops, []);
+  const c = await submit("c", "third");
+  finish(assigned[1]);
+  await count(starts, 2);
+  assert.deepEqual(stops, [starts[0].session]);
+  assert.equal(pool.jobStatus("b", b.jobId).status, "completed");
+  finish(starts[1]);
+  await count(assigned, 3);
+  assert.equal(assigned[2].id, c.jobId);
+});

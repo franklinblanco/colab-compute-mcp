@@ -4,6 +4,8 @@ import { profiles, type Hardware, type JobInput, type poolStopSchema } from "./t
 
 const MAX_RETAINED_RESULTS = 128;
 const MAX_LOG_BYTES = 64 * 1024;
+// Longer than the transport's own cleanup timeout, so this is only a backstop.
+const SETTLE_TIMEOUT_MS = 45_000;
 
 type VmState = "provisioning" | "ready" | "draining" | "stopping";
 type JobState = "queued" | "running" | "completed" | "failed" | "cancelled" | "timed_out";
@@ -68,9 +70,28 @@ export interface PoolOptions {
   idleTimeoutSeconds: number;
   maxCpuJobs: number;
   maxHighMemJobs: number;
+  /** How long a cancelled run or a cleanup may take before its job gives up on it. */
+  settleTimeoutMs?: number;
 }
 
 const message = (error: unknown) => error instanceof Error ? error.message : "Colab operation failed.";
+
+/** Reject if the operation is still pending `ms` after it starts, or after `signal` aborts if given. */
+function settleWithin<T>(operation: Promise<T>, ms: number, signal?: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let timer: NodeJS.Timeout | undefined;
+    const arm = () => {
+      timer = setTimeout(() => reject(new Error("The Colab operation did not settle in time.")), ms);
+    };
+    if (!signal || signal.aborted) arm();
+    else signal.addEventListener("abort", arm, { once: true });
+    void operation.then(resolve, reject).finally(() => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", arm);
+    });
+  });
+}
+
 const tail = (log: string) => Buffer.from(log).subarray(-MAX_LOG_BYTES).toString("utf8");
 
 export class ColabPool {
@@ -174,9 +195,12 @@ export class ColabPool {
   }
 
   private async execute(job: Job, vm: Vm): Promise<void> {
+    const { signal } = job.controller;
+    const settleTimeoutMs = this.options.settleTimeoutMs ?? SETTLE_TIMEOUT_MS;
     let result: Partial<JobStatus> & { status: JobState };
     try {
-      const output = await this.transport.run(vm.sessionName, job.id, job.input, job.controller.signal);
+      const output = await settleWithin(
+        this.transport.run(vm.sessionName, job.id, job.input, signal), settleTimeoutMs, signal);
       result = {
         ...output, stdout: tail(output.stdout), stderr: tail(output.stderr),
         status: output.exitCode === 0 && output.error === undefined ? "completed" : "failed",
@@ -184,17 +208,18 @@ export class ColabPool {
     } catch (error) {
       result = { status: "failed", error: message(error) };
     }
-    if (job.controller.signal.aborted) result = { status: job.controller.signal.reason };
+    if (signal.aborted) result = { status: signal.reason };
     job.finishing = true;
     clearTimeout(job.timeout);
     try {
-      await this.transport.clean(vm.sessionName, job.id);
+      await settleWithin(this.transport.clean(vm.sessionName, job.id), settleTimeoutMs);
     } catch {
       // Never return an unconfirmed slot to service. Other jobs can finish before retirement.
       if (vm.state === "ready") vm.state = "draining";
+    } finally {
+      vm.jobs.delete(job);
+      vm.lastIdleAt = Date.now();
     }
-    vm.jobs.delete(job);
-    vm.lastIdleAt = Date.now();
     if (vm.state === "draining" && vm.jobs.size === 0 && !this.closing) {
       void this.stopVm(vm).catch(() => {});
     }

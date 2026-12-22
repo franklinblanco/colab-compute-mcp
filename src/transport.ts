@@ -292,7 +292,7 @@ export async function makeTransport(directory: string): Promise<ColabTransport> 
       }
     },
     async clean(session, job) {
-      await checked(remote(session, "clean", job), "Could not clean the Colab job directory.");
+      await checked(remote(session, "clean", job), "Could not clean the Colab job directory.", 30_000);
     },
     stop,
     async reconcileOrphans(ownsSession) {

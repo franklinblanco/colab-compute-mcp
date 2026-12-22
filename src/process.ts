@@ -23,11 +23,23 @@ export function exit(child: ChildProcess): Promise<number> {
 }
 
 export function terminate(child: ChildProcess): void {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (!child.pid) return;
+  // SSH clients pass their stdio to the ControlMaster, which can hold it open after they die.
+  // Close our ends so that "close" always follows the exit.
+  const release = () => {
+    for (const stream of child.stdio) stream?.destroy();
+  };
+  if (child.exitCode !== null || child.signalCode !== null) {
+    release();
+    return;
+  }
   child.kill("SIGTERM");
   const force = setTimeout(() => child.kill("SIGKILL"), 1000);
   force.unref();
-  child.once("exit", () => clearTimeout(force));
+  child.once("exit", () => {
+    clearTimeout(force);
+    release();
+  });
 }
 
 function watchAbort(child: ChildProcess, signal?: AbortSignal): () => void {

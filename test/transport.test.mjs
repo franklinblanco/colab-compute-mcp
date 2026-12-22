@@ -4,8 +4,10 @@ import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { checked } from "../dist/process.js";
 import { makeTransport, publishArtifacts, workspaceFileList } from "../dist/transport.js";
 import { runSchema } from "../dist/tools.js";
+import { until } from "./client.mjs";
 
 const signal = new AbortController().signal;
 
@@ -77,6 +79,18 @@ test("artifact publishing refuses source links, hard links, Git metadata and sym
   assert.equal(await readFile(join(local, "nested", "sentinel"), "utf8"), "updated");
 });
 
+// The transport searches ~/.local/bin first, so fakes there replace the real CLI and SSH.
+async function transportFor(root) {
+  const home = process.env.HOME;
+  process.env.HOME = join(root, "home");
+  try {
+    return await makeTransport(join(root, "state"));
+  } finally {
+    if (home === undefined) delete process.env.HOME;
+    else process.env.HOME = home;
+  }
+}
+
 // Run stop() against a fake CLI that records its arguments, replaces the state file, and fails.
 async function failedStop(t, stateAfter) {
   const root = await temp(t);
@@ -96,16 +110,7 @@ exit 1
   await writeFile(state + ".lock", "");
   await writeFile(join(pool, session + ".owner"), String(process.pid));
 
-  // The transport searches ~/.local/bin first, so the real CLI is never reached.
-  const home = process.env.HOME;
-  process.env.HOME = join(root, "home");
-  let transport;
-  try {
-    transport = await makeTransport(join(root, "state"));
-  } finally {
-    if (home === undefined) delete process.env.HOME;
-    else process.env.HOME = home;
-  }
+  const transport = await transportFor(root);
   const error = await transport.stop(session).then(() => undefined, (failure) => failure);
   assert.equal(await readFile(join(root, "calls"), "utf8"), `--config ${state} stop -s ${session}\n`);
   return { error, files: (await readdir(pool)).sort(), session };
@@ -135,6 +140,62 @@ test("a failed stop clears a session that the CLI already dropped", async (t) =>
       const { error, files } = await failedStop(t, stateAfter);
       assert.equal(error, undefined);
       assert.deepEqual(files, []);
+    });
+  }
+});
+
+// An SSH client passes its stdio to the ControlMaster, which keeps the descriptors open after the
+// client dies. A background process that inherits stdio stands in for the master.
+async function killHolders(root) {
+  const pids = await readFile(join(root, "holders"), "utf8").catch(() => "");
+  for (const pid of pids.split("\n").filter(Boolean)) {
+    try {
+      process.kill(Number(pid), "SIGKILL");
+    } catch {
+      // The holder already exited.
+    }
+  }
+}
+const holdStdio = (root) => `sleep 60 & echo $! >> '${join(root, "holders")}'`;
+
+for (const action of ["prepare", "upload", "run", "artifacts"]) {
+  test(`aborting during ${action} settles while the ControlMaster holds the client's stdio`, { timeout: 10_000 }, async (t) => {
+    const root = await temp(t);
+    t.after(() => killHolders(root));
+    const bin = join(root, "home", ".local", "bin");
+    const workspace = join(root, "workspace");
+    await mkdir(bin, { recursive: true });
+    await mkdir(workspace);
+    await mkdir(join(root, "state"), { mode: 0o700 });
+    await writeFile(join(workspace, "file"), "data");
+    await writeFile(join(bin, "ssh"), `#!/bin/sh
+case "$*" in
+  *"' '${action}' 'job'"*) ;;
+  *"' 'upload' 'job'") exec cat > /dev/null ;;
+  *) exit 0 ;;
+esac
+${holdStdio(root)}
+: > '${join(root, "stuck")}'
+exec sleep 60
+`, { mode: 0o755 });
+    const transport = await transportFor(root);
+    const controller = new AbortController();
+    const settled = transport.run("mcp-0123456789ab", "job", runSchema.parse({
+      command: "true", workspacePath: workspace, artifactPaths: ["file"],
+    }), controller.signal).then(() => "resolved", (reason) => reason);
+    await until(async () => (await readdir(root)).includes("stuck"));
+    controller.abort("timed_out");
+    assert.equal(await settled, "timed_out");
+  });
+}
+
+test("a command timeout settles when a descendant holds its stdio", { timeout: 10_000 }, async (t) => {
+  for (const [name, last] of [["running child", "exec sleep 60"], ["exited child", "exit 0"]]) {
+    await t.test(name, async (t) => {
+      const root = await temp(t);
+      t.after(() => killHolders(root));
+      await assert.rejects(checked({ program: "/bin/sh", args: ["-c", `${holdStdio(root)}; ${last}`] },
+        "Timed out.", 300), /Timed out/u);
     });
   }
 });
