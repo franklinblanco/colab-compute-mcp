@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { publishArtifacts, workspaceFileList } from "../dist/transport.js";
+import { makeTransport, publishArtifacts, workspaceFileList } from "../dist/transport.js";
 import { runSchema } from "../dist/tools.js";
 
 const signal = new AbortController().signal;
@@ -75,4 +75,66 @@ test("artifact publishing refuses source links, hard links, Git metadata and sym
   await rm(join(local, "nested"));
   await publishArtifacts(stage, local, signal);
   assert.equal(await readFile(join(local, "nested", "sentinel"), "utf8"), "updated");
+});
+
+// Run stop() against a fake CLI that records its arguments, replaces the state file, and fails.
+async function failedStop(t, stateAfter) {
+  const root = await temp(t);
+  const session = "mcp-0123456789ab";
+  const pool = join(root, "state", "pool");
+  const bin = join(root, "home", ".local", "bin");
+  await mkdir(bin, { recursive: true });
+  await mkdir(pool, { recursive: true, mode: 0o700 });
+  await writeFile(join(root, "after"), stateAfter);
+  await writeFile(join(bin, "colab"), `#!/bin/sh
+printf '%s\\n' "$*" >> '${join(root, "calls")}'
+cat '${join(root, "after")}' > "$2"
+exit 1
+`, { mode: 0o755 });
+  const state = join(pool, session + ".json");
+  await writeFile(state, JSON.stringify({ [session]: { name: session } }));
+  await writeFile(state + ".lock", "");
+  await writeFile(join(pool, session + ".owner"), String(process.pid));
+
+  // The transport searches ~/.local/bin first, so the real CLI is never reached.
+  const home = process.env.HOME;
+  process.env.HOME = join(root, "home");
+  let transport;
+  try {
+    transport = await makeTransport(join(root, "state"));
+  } finally {
+    if (home === undefined) delete process.env.HOME;
+    else process.env.HOME = home;
+  }
+  const error = await transport.stop(session).then(() => undefined, (failure) => failure);
+  assert.equal(await readFile(join(root, "calls"), "utf8"), `--config ${state} stop -s ${session}\n`);
+  return { error, files: (await readdir(pool)).sort(), session };
+}
+
+test("a failed stop is retried while the VM may still be running", async (t) => {
+  for (const [name, stateAfter] of [
+    ["session still saved", JSON.stringify({ "mcp-0123456789ab": { name: "mcp-0123456789ab" } })],
+    ["invalid JSON", "{"],
+    ["empty file", ""],
+    ["not an object", "[]"],
+  ]) {
+    await t.test(name, async (t) => {
+      const { error, files, session } = await failedStop(t, stateAfter);
+      assert.match(error?.message ?? "", /Could not stop the Colab VM/u);
+      assert.deepEqual(files, [session + ".json", session + ".json.lock", session + ".owner"]);
+    });
+  }
+});
+
+test("a failed stop clears a session that the CLI already dropped", async (t) => {
+  for (const [name, stateAfter] of [
+    ["no sessions", "{}"],
+    ["only another session", JSON.stringify({ "mcp-ba9876543210": {} })],
+  ]) {
+    await t.test(name, async (t) => {
+      const { error, files } = await failedStop(t, stateAfter);
+      assert.equal(error, undefined);
+      assert.deepEqual(files, []);
+    });
+  }
 });

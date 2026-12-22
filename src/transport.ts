@@ -14,6 +14,7 @@ const host = "root@colab-runtime";
 const fallbackExclusions = [".git", "node_modules", "target", "dist", ".t3", ".venv"];
 const shellCommand = (args: readonly string[]) => args.map((arg) => "'" + arg.replaceAll("'", "'\\''") + "'").join(" ");
 const loadSchema = z.object({ cpu: z.number(), memoryAvailable: z.number() });
+const savedSessionsSchema = z.record(z.string(), z.unknown());
 const gitListLimit = 32 * 1024 * 1024;
 
 async function findColab(paths: string[]) {
@@ -198,7 +199,13 @@ export async function makeTransport(directory: string): Promise<ColabTransport> 
     await rm(join(poolDir, socket(session)), { force: true });
     if (await lstatIfPresent(config(session))) {
       await checked(colab(["--config", config(session), "stop", "-s", session]), message, 30_000,
-        { diagnostic: true });
+        { diagnostic: true }).catch(async (error: unknown) => {
+        // The CLI drops a session once Colab no longer lists its VM, then reports it as not found.
+        // Any other failure keeps the entry, so the VM may still be running and must be retried.
+        const saved = await readFile(config(session), "utf8")
+          .then((text) => savedSessionsSchema.parse(JSON.parse(text))).catch(() => undefined);
+        if (!saved || Object.hasOwn(saved, session)) throw error;
+      });
       await rm(config(session), { force: true });
     }
     await rm(config(session) + ".lock", { force: true });
@@ -223,7 +230,15 @@ export async function makeTransport(directory: string): Promise<ColabTransport> 
         "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
         "-o", "BatchMode=yes", "-o", "ProxyCommand=" + proxyCommand.replaceAll("%", "%%"), "-i", key, host,
       ]);
-      const child = launch(command, { stdio: "ignore" });
+      const child = launch(command, { stdio: ["ignore", "ignore", "pipe"] });
+      const errChunks: Buffer[] = [];
+      let errSize = 0;
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (errSize < 4096) {
+          errChunks.push(chunk);
+          errSize += chunk.length;
+        }
+      });
       const closed = exit(child).catch(() => -1);
       masters.set(session, { child, closed });
       const unavailable = "Could not open the Colab SSH ControlMaster.";
@@ -242,7 +257,8 @@ export async function makeTransport(directory: string): Promise<ColabTransport> 
           }
         })()]);
       } catch {
-        throw new Error(unavailable);
+        const detail = Buffer.concat(errChunks).toString("utf8").trim().slice(0, 800);
+        throw new Error(detail ? `${unavailable} stderr: ${detail}` : unavailable);
       } finally {
         ready.abort();
       }
